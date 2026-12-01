@@ -1,229 +1,61 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../auth/useAuth'
+import AppHeader, { BrandMark } from '../components/AppHeader'
+import { ConfirmDialog, Modal, type ConfirmRequest } from '../components/Modal'
+import { EmptyState, ErrorState, LoadingBlock } from '../components/StateViews'
+import AssetCard from '../components/workspace/AssetCard'
+import PrintReport from '../components/workspace/PrintReport'
+import RelationGraph, { RelationLineage } from '../components/workspace/RelationGraph'
+import {
+  AssetKindIcon,
+  IconArrowRight,
+  IconCheck,
+  IconImage,
+  IconLayers,
+  IconLink,
+  IconNetwork,
+  IconPassport,
+  IconPencil,
+  IconPlus,
+  IconPrint,
+  IconReport,
+} from '../components/icons'
+import {
+  ASSET_BUCKET,
+  ASSET_KIND_LABEL,
+  ASSET_KIND_ORDER,
+  classifyAsset,
+  createPreviewUrls,
+  pickCoverAsset,
+  sortAssetsByCreation,
+} from '../lib/assets'
+import { formatDate, formatDateTime, splitProjectName } from '../lib/format'
+import { buildAssetGraph, DERIVED_FROM_RELATION_TYPE } from '../lib/graph'
+import type { Asset, AssetRelation, CreationEvent, Passport, Project } from '../lib/types'
 
 const ASSET_CREATED_EVENT_TYPE = 'asset_created'
-const ASSET_BUCKET = 'creator-assets'
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024
 const SIGNED_URL_TTL_SECONDS = 60
 const PASSPORT_PUBLIC_NOTICE = '공개 링크를 아는 사람은 로그인 없이 저장된 창작자 설명·이용 조건과 에셋 이름·유형·등록 시각을 볼 수 있습니다. 원본 관계는 최대 1개가 제공되며, 원본 패스포트가 공개 상태이면 원본 에셋 이름과 공개 식별자가, 비공개이면 비공개 표시만 제공됩니다. 프로젝트 이름과 작업 기록은 공개되지 않습니다.'
 const PASSPORT_FILE_NOTICE = '원본 파일은 비공개로 유지되며 패스포트 공개 링크로 열거나 다운로드할 수 없습니다. 소유자가 다운로드 버튼으로 발급한 별도 다운로드 링크는 60초간 유효하므로 공유에 주의해 주세요.'
+const COMMON_ASSET_TYPES = ['이미지', '텍스트', '문서', '음원']
+
+const TABS = [
+  { id: 'overview', label: '개요', Icon: IconLayers },
+  { id: 'assets', label: '에셋', Icon: IconImage },
+  { id: 'relations', label: '창작 관계', Icon: IconNetwork },
+  { id: 'passports', label: 'Passport', Icon: IconPassport },
+  { id: 'report', label: '보고서', Icon: IconReport },
+] as const
+
+type TabId = (typeof TABS)[number]['id']
 
 function sanitizeFilename(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? 'file'
   const sanitized = base.replace(/[^a-zA-Z0-9._-]/g, '_')
   return sanitized === '' || sanitized === '.' || sanitized === '..' ? 'file' : sanitized
-}
-
-type Project = {
-  id: string
-  name: string
-}
-
-type Asset = {
-  id: string
-  name: string
-  asset_type: string
-  storage_path: string | null
-  created_at: string
-}
-
-type CreationEvent = {
-  id: string
-  asset_id: string
-  event_type: string
-  created_at: string
-}
-
-type AssetRelation = {
-  id: string
-  from_asset_id: string
-  to_asset_id: string
-  relation_type: string
-  created_at: string
-}
-
-type PassportData = {
-  statement: string | null
-  license: string | null
-}
-
-type Passport = {
-  id: string
-  asset_id: string
-  public_id: string
-  is_public: boolean
-  published_at: string | null
-  data: PassportData
-  updated_at: string
-}
-
-const DERIVED_FROM_RELATION_TYPE = 'derived_from'
-
-type GraphNode = Asset & {
-  level: number
-  row: number
-}
-
-type GraphEdge = {
-  id: string
-  sourceAssetId: string
-  derivedAssetId: string
-}
-
-function AssetGraph({ assets, relations }: { assets: Asset[]; relations: AssetRelation[] }) {
-  const assetsById = new Map(assets.map((asset) => [asset.id, asset]))
-  const graphEdges: GraphEdge[] = relations
-    .filter(
-      (relation) =>
-        relation.relation_type === DERIVED_FROM_RELATION_TYPE &&
-        assetsById.has(relation.from_asset_id) &&
-        assetsById.has(relation.to_asset_id),
-    )
-    .map((relation) => ({
-      id: relation.id,
-      // DB: from_asset_id is the derived asset and to_asset_id is its source.
-      sourceAssetId: relation.to_asset_id,
-      derivedAssetId: relation.from_asset_id,
-    }))
-
-  if (assets.length === 0) {
-    return <p className="mt-4 text-neutral-600">아직 에셋이 없습니다.</p>
-  }
-
-  if (graphEdges.length === 0) {
-    return <p className="mt-4 text-neutral-600">아직 원본·파생 관계가 없습니다. 관계를 추가하면 창작 출처를 관계도로 볼 수 있습니다.</p>
-  }
-
-  const childrenBySource = new Map<string, string[]>()
-  const incomingEdgeCount = new Map(assets.map((asset) => [asset.id, 0]))
-  for (const edge of graphEdges) {
-    childrenBySource.set(edge.sourceAssetId, [...(childrenBySource.get(edge.sourceAssetId) ?? []), edge.derivedAssetId])
-    incomingEdgeCount.set(edge.derivedAssetId, (incomingEdgeCount.get(edge.derivedAssetId) ?? 0) + 1)
-  }
-
-  const levelsByAssetId = new Map<string, number>()
-  const queue = assets.filter((asset) => incomingEdgeCount.get(asset.id) === 0)
-  let queueIndex = 0
-
-  // Kahn traversal terminates even when malformed data contains a provenance cycle.
-  while (queueIndex < queue.length) {
-    const asset = queue[queueIndex]
-    queueIndex += 1
-    const level = levelsByAssetId.get(asset.id) ?? 0
-    levelsByAssetId.set(asset.id, level)
-
-    for (const childId of childrenBySource.get(asset.id) ?? []) {
-      levelsByAssetId.set(childId, Math.max(levelsByAssetId.get(childId) ?? 0, level + 1))
-      const remainingIncomingEdges = (incomingEdgeCount.get(childId) ?? 1) - 1
-      incomingEdgeCount.set(childId, remainingIncomingEdges)
-      if (remainingIncomingEdges === 0) {
-        queue.push(assetsById.get(childId)!)
-      }
-    }
-  }
-
-  const cycleDetected = levelsByAssetId.size < assets.length
-  const cycleLevel = Math.max(0, ...levelsByAssetId.values()) + 1
-  for (const asset of assets) {
-    if (!levelsByAssetId.has(asset.id)) levelsByAssetId.set(asset.id, cycleLevel)
-  }
-
-  const nodesByLevel = new Map<number, Asset[]>()
-  for (const asset of assets) {
-    const level = levelsByAssetId.get(asset.id) ?? 0
-    nodesByLevel.set(level, [...(nodesByLevel.get(level) ?? []), asset])
-  }
-
-  const graphNodes: GraphNode[] = []
-  for (const [level, levelAssets] of nodesByLevel) {
-    levelAssets.forEach((asset, row) => graphNodes.push({ ...asset, level, row }))
-  }
-
-  const nodeWidth = 180
-  const nodeHeight = 68
-  const horizontalGap = 44
-  const verticalGap = 78
-  const widestLevel = Math.max(...Array.from(nodesByLevel.values(), (levelAssets) => levelAssets.length))
-  const graphWidth = Math.max(640, widestLevel * nodeWidth + (widestLevel - 1) * horizontalGap + 64)
-  const graphHeight = Math.max(260, (nodesByLevel.size - 1) * (nodeHeight + verticalGap) + nodeHeight + 64)
-  const nodePosition = (node: GraphNode) => {
-    const nodesInLevel = nodesByLevel.get(node.level) ?? []
-    const levelWidth = nodesInLevel.length * nodeWidth + (nodesInLevel.length - 1) * horizontalGap
-    return {
-      left: (graphWidth - levelWidth) / 2 + node.row * (nodeWidth + horizontalGap),
-      top: 32 + node.level * (nodeHeight + verticalGap),
-    }
-  }
-  const graphNodesById = new Map(graphNodes.map((node) => [node.id, node]))
-  const connectedAssetIds = new Set(graphEdges.flatMap((edge) => [edge.sourceAssetId, edge.derivedAssetId]))
-  const unconnectedAssets = assets.filter((asset) => !connectedAssetIds.has(asset.id))
-
-  return (
-    <>
-      {cycleDetected && <p className="mt-4 text-sm text-amber-700">창작 출처에 순환 관계가 감지되어 아래에 표시했습니다.</p>}
-      <div className="mt-4 overflow-x-auto rounded-md border border-neutral-200 bg-white">
-        <div className="relative" style={{ width: graphWidth, height: graphHeight }}>
-          <svg className="absolute inset-0 h-full w-full" aria-hidden="true">
-            <defs>
-              <marker id="asset-graph-arrow" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
-                <path d="M 0 0 L 8 4 L 0 8 z" fill="currentColor" />
-              </marker>
-            </defs>
-            {graphEdges.map((edge) => {
-              const sourceNode = graphNodesById.get(edge.sourceAssetId)
-              const derivedNode = graphNodesById.get(edge.derivedAssetId)
-              if (!sourceNode || !derivedNode) return null
-              const sourcePosition = nodePosition(sourceNode)
-              const derivedPosition = nodePosition(derivedNode)
-              const startX = sourcePosition.left + nodeWidth / 2
-              const startY = sourcePosition.top + nodeHeight
-              const endX = derivedPosition.left + nodeWidth / 2
-              const endY = derivedPosition.top - 8
-              const labelX = (startX + endX) / 2
-              const labelY = (startY + endY) / 2
-              return (
-                <g key={edge.id} className="text-neutral-400">
-                  <line x1={startX} y1={startY} x2={endX} y2={endY} stroke="currentColor" markerEnd="url(#asset-graph-arrow)" />
-                  <text x={labelX} y={labelY - 4} textAnchor="middle" className="fill-neutral-500 text-[11px]">
-                    원본에서 파생
-                  </text>
-                </g>
-              )
-            })}
-          </svg>
-          {graphNodes.map((node) => {
-            const position = nodePosition(node)
-            return (
-              <div
-                key={node.id}
-                className="absolute rounded-md border border-neutral-300 bg-neutral-50 px-3 py-2 shadow-sm"
-                style={{ width: nodeWidth, height: nodeHeight, left: position.left, top: position.top }}
-              >
-                <p className="truncate text-sm font-medium" title={node.name}>{node.name}</p>
-                <p className="mt-1 truncate text-xs text-neutral-600" title={node.asset_type}>{node.asset_type}</p>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-      <p className="mt-2 text-xs text-neutral-600 sm:hidden">관계도를 좌우로 스크롤해 전체를 확인하세요.</p>
-      {unconnectedAssets.length > 0 && (
-        <div className="mt-4">
-          <h3 className="text-sm font-medium text-neutral-700">연결되지 않은 에셋</h3>
-          <ul className="mt-2 flex flex-wrap gap-2">
-            {unconnectedAssets.map((asset) => (
-              <li key={asset.id} className="rounded-md border border-neutral-200 px-3 py-2 text-sm">
-                <span className="font-medium">{asset.name}</span>
-                <span className="text-neutral-600"> - {asset.asset_type}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </>
-  )
 }
 
 // Provenance is derived on the fly from asset_relations; never copied into passport data.
@@ -235,6 +67,32 @@ function getProvenanceSummary(assetId: string, relations: AssetRelation[], asset
     .filter((relation) => relation.relation_type === DERIVED_FROM_RELATION_TYPE && relation.to_asset_id === assetId)
     .map((relation) => assetNamesById.get(relation.from_asset_id) ?? '알 수 없는 에셋')
   return { sources, derivatives }
+}
+
+function PanelHeading({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="min-w-0">
+        <h2 className="title-serif text-xl sm:text-2xl">{title}</h2>
+        {description && <p className="mt-1 text-sm text-muted">{description}</p>}
+      </div>
+      {action}
+    </div>
+  )
+}
+
+function CardHeading({ title, onMore, moreLabel }: { title: string; onMore?: () => void; moreLabel?: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <h3 className="title-serif text-lg">{title}</h3>
+      {onMore && (
+        <button type="button" onClick={onMore} className="btn btn-ghost btn-sm -mr-2 text-gold-dark">
+          {moreLabel}
+          <IconArrowRight className="h-4 w-4" />
+        </button>
+      )}
+    </div>
+  )
 }
 
 export default function ProjectWorkspacePage() {
@@ -284,6 +142,11 @@ export default function ProjectWorkspacePage() {
   } | null>(null)
   const reportDateRef = useRef<HTMLTimeElement | null>(null)
   const [updatingVisibility, setUpdatingVisibility] = useState(false)
+  const [activeTab, setActiveTab] = useState<TabId>('overview')
+  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({})
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null)
+  const confirmResolver = useRef<((accepted: boolean) => void) | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
 
   const loadAssets = useCallback(async (active = true) => {
     if (!projectId) return []
@@ -417,7 +280,7 @@ export default function ProjectWorkspacePage() {
 
       const { data, error } = await supabase
         .from('projects')
-        .select('id, name')
+        .select('id, name, created_at')
         .eq('id', projectId)
         .maybeSingle()
 
@@ -457,24 +320,62 @@ export default function ProjectWorkspacePage() {
     return () => {
       active = false
     }
-  }, [loadAssets, loadTimeline, loadRelations, loadPassports, projectId])
+  }, [loadAssets, loadTimeline, loadRelations, loadPassports, projectId, reloadKey])
 
   useEffect(() => {
     function updateReportDate() {
       const now = new Date()
       if (reportDateRef.current) {
         reportDateRef.current.dateTime = now.toISOString()
-        reportDateRef.current.textContent = now.toLocaleString('ko-KR')
+        reportDateRef.current.textContent = formatDateTime(now.toISOString())
       }
     }
     window.addEventListener('beforeprint', updateReportDate)
     return () => window.removeEventListener('beforeprint', updateReportDate)
   }, [])
 
+  useEffect(() => {
+    let active = true
+    void createPreviewUrls(assets).then((urls) => {
+      if (active) setPreviewUrls(urls)
+    })
+    return () => {
+      active = false
+    }
+  }, [assets])
+
+  function requestConfirm(request: ConfirmRequest): Promise<boolean> {
+    return new Promise((resolve) => {
+      confirmResolver.current = resolve
+      setConfirmRequest(request)
+    })
+  }
+
+  function answerConfirm(accepted: boolean) {
+    confirmResolver.current?.(accepted)
+    confirmResolver.current = null
+    setConfirmRequest(null)
+  }
+
   async function refreshAssetsAndTimeline() {
     const currentAssets = await loadAssets()
     await loadTimeline(currentAssets)
     await loadPassports(currentAssets)
+  }
+
+  function closeAssetForm() {
+    setIsAddingAsset(false)
+    setAssetName('')
+    setAssetType('')
+    setAssetFile(null)
+    setCreateError(null)
+  }
+
+  function closeRelationForm() {
+    setIsAddingRelation(false)
+    setDerivedAssetId('')
+    setSourceAssetId('')
+    setRelationCreateError(null)
   }
 
   async function handleCreateAsset(event: React.FormEvent<HTMLFormElement>) {
@@ -639,9 +540,21 @@ export default function ProjectWorkspacePage() {
 
     relationDeletePending.current = true
     try {
-      if (!window.confirm(
-        `다음 원본·파생 관계를 삭제하시겠습니까?\n\n파생 에셋: ${derivedAsset.name}\n원본 에셋: ${sourceAsset.name}\n\n관계만 삭제됩니다. 에셋·파일·패스포트·작업 기록은 유지되지만 창작 출처 표시는 변경됩니다.`,
-      )) return
+      const accepted = await requestConfirm({
+        title: '원본·파생 관계를 삭제하시겠습니까?',
+        confirmLabel: '관계 삭제',
+        tone: 'danger',
+        body: (
+          <>
+            <p className="rounded-lg bg-ivory px-3 py-2 text-navy">
+              <span className="block">{`파생 에셋: ${derivedAsset.name}`}</span>
+              <span className="block">{`원본 에셋: ${sourceAsset.name}`}</span>
+            </p>
+            <p>관계만 삭제됩니다. 에셋·파일·패스포트·작업 기록은 유지되지만 창작 출처 표시는 변경됩니다.</p>
+          </>
+        ),
+      })
+      if (!accepted) return
 
       setDeletingRelationId(relation.id)
       const { data, error } = await supabase
@@ -718,9 +631,22 @@ export default function ProjectWorkspacePage() {
 
   async function handleSetPassportVisibility(passport: Passport, isPublic: boolean) {
     if (updatingVisibility) return
-    if (isPublic && !window.confirm(
-      `${PASSPORT_PUBLIC_NOTICE}\n\n${PASSPORT_FILE_NOTICE}\n\n창작자 설명·이용 조건에 개인정보나 공개하면 안 되는 내용이 없는지 확인해 주세요. 저장된 내용으로 패스포트를 공개하시겠습니까?`,
-    )) return
+    if (isPublic) {
+      const accepted = await requestConfirm({
+        title: '패스포트를 공개하시겠습니까?',
+        confirmLabel: '공개하기',
+        body: (
+          <>
+            <p>{PASSPORT_PUBLIC_NOTICE}</p>
+            <p>{PASSPORT_FILE_NOTICE}</p>
+            <p className="font-semibold text-navy">
+              창작자 설명·이용 조건에 개인정보나 공개하면 안 되는 내용이 없는지 확인해 주세요. 저장된 내용으로 패스포트를 공개하시겠습니까?
+            </p>
+          </>
+        ),
+      })
+      if (!accepted) return
+    }
 
     setUpdatingVisibility(true)
     const { error } = await supabase
@@ -747,6 +673,21 @@ export default function ProjectWorkspacePage() {
     }
   }
 
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    const targets: Record<string, number> = {
+      ArrowRight: index + 1,
+      ArrowLeft: index - 1,
+      Home: 0,
+      End: TABS.length - 1,
+    }
+    if (!(event.key in targets)) return
+    event.preventDefault()
+    const next = TABS[(targets[event.key] + TABS.length) % TABS.length].id
+    setActiveTab(next)
+    document.getElementById(`tab-${next}`)?.focus()
+  }
+
+  const sortedAssets = sortAssetsByCreation(assets)
   const assetNamesById = new Map(assets.map((asset) => [asset.id, asset.name]))
   const passportsByAssetId = new Map(passports.map((passport) => [passport.asset_id, passport]))
   const reportLoading = workspaceLoading || assetsLoading || timelineLoading || relationsLoading || passportsLoading
@@ -763,569 +704,821 @@ export default function ProjectWorkspacePage() {
       : reportBusy
         ? '저장 작업이 끝난 뒤 인쇄해 주세요.'
         : '소유자용 전체 보고서에는 비공개 Passport도 포함됩니다. 외부 공유에 주의해 주세요. 저장된 데이터만 출력하며, 파일 URL과 저장 경로는 포함하지 않습니다.'
-  const reportAssets = [...assets].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
 
+  const assetsReady = !assetsLoading && !assetsError
+  const relationsReady = !relationsLoading && !relationsError
+  const passportsReady = !passportsLoading && !passportsError
+  const publicPassportCount = passports.filter((passport) => passport.is_public).length
+  const audioCount = assets.filter((asset) => classifyAsset(asset) === 'audio').length
+  const coverAsset = pickCoverAsset(assets)
+  const coverUrl = coverAsset ? previewUrls[coverAsset.id] : undefined
+  const graphModel = buildAssetGraph(assets, relations)
+  const assetGroups = ASSET_KIND_ORDER
+    .map((kind) => ({ kind, items: sortedAssets.filter((asset) => classifyAsset(asset) === kind) }))
+    .filter((group) => group.items.length > 0)
+  const dialogOpen = confirmRequest !== null || isAddingAsset || isAddingRelation
+  const nameParts = project ? splitProjectName(project.name) : null
+  const tabCounts: Partial<Record<TabId, number | null>> = {
+    assets: assetsReady ? assets.length : null,
+    relations: relationsReady ? relations.length : null,
+  }
+  const stats = [
+    { label: '에셋', value: assetsReady ? String(assets.length) : '-' },
+    { label: '창작 관계', value: relationsReady ? String(relations.length) : '-' },
+    { label: '음원', value: assetsReady ? String(audioCount) : '-' },
+    { label: '공개 Passport', value: passportsReady ? `${publicPassportCount}/${passports.length}` : '-' },
+  ]
+  const panel = (id: TabId) => ({
+    role: 'tabpanel' as const,
+    id: `panel-${id}`,
+    'aria-labelledby': `tab-${id}`,
+    hidden: activeTab !== id,
+  })
 
-  return (
-    <main lang="ko" className="project-workspace min-h-full bg-neutral-50 text-neutral-900 [overflow-wrap:anywhere]">
-      <div className="workspace-screen mx-auto max-w-5xl px-8 py-16">
-        <Link to="/projects" className="text-sm text-neutral-600 underline-offset-4 hover:underline">
-          프로젝트 목록으로 돌아가기
-        </Link>
-
-        {workspaceLoading && <p className="mt-8 text-neutral-600">작업 공간을 불러오는 중…</p>}
-        {workspaceError && <p className="mt-8 text-red-700">{workspaceError}</p>}
-
-        {!workspaceLoading && !workspaceError && project && (
-          <>
-            <div className="mt-8 flex flex-wrap items-center justify-between gap-3">
-              <h1 className="text-3xl font-semibold tracking-tight">{project.name}</h1>
+  function renderRelationRow(relation: AssetRelation) {
+    const isDerived = relation.relation_type === DERIVED_FROM_RELATION_TYPE
+    const fromName = assetNamesById.get(relation.from_asset_id) ?? '알 수 없는 에셋'
+    const toName = assetNamesById.get(relation.to_asset_id) ?? '알 수 없는 에셋'
+    return (
+      <li key={relation.id} className="card p-4">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+          <div className="grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr] sm:items-center sm:gap-4">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-gold-dark">{isDerived ? '원본' : '에셋'}</p>
+              <p className="title-serif">{isDerived ? toName : fromName}</p>
+            </div>
+            <IconArrowRight className="h-5 w-5 rotate-90 text-gold-dark sm:rotate-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-gold-dark">{isDerived ? '파생' : '관련 에셋'}</p>
+              <p className="title-serif">{isDerived ? fromName : toName}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 sm:flex-col sm:items-end sm:gap-2">
+            <p className="text-sm text-muted">등록일 {formatDateTime(relation.created_at)}</p>
+            {!isDerived && <span className="badge">{`기타 관계 (${relation.relation_type})`}</span>}
+            {isDerived && (
               <button
                 type="button"
-                onClick={() => {
-                  setIsAddingAsset(true)
-                  setCreateError(null)
-                }}
-                className="rounded-md border border-neutral-300 px-4 py-2 text-sm text-neutral-700 max-sm:min-h-11 max-sm:min-w-11"
+                disabled={deletingRelationId !== null || creatingRelation || assetsLoading || assetsError !== null}
+                onClick={() => void handleDeleteRelation(relation)}
+                className="btn btn-danger btn-sm"
               >
-                에셋 추가
+                {deletingRelationId === relation.id ? '삭제 중…' : '관계 삭제'}
               </button>
-            </div>
-
-            <div className="mt-4">
-              <button
-                type="button"
-                disabled={!canPrintReport}
-                aria-describedby="report-status"
-                onClick={() => {
-                  if (canPrintReport) window.print()
-                }}
-                className="rounded-md border border-neutral-300 px-4 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11"
-              >
-                전체 보고서 인쇄 / PDF 저장
-              </button>
-              <p id="report-status" role="status" className="mt-2 text-sm text-neutral-600">{reportStatus}</p>
-              <p className="mt-1 text-xs text-neutral-600">인쇄창에서 A4와 PDF 저장을 선택하세요. 브라우저 머리글·바닥글은 꺼 주세요.</p>
-            </div>
-
-            {isAddingAsset && (
-              <form onSubmit={handleCreateAsset} className="mt-8 max-w-xl rounded-md border border-neutral-200 p-4">
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <label htmlFor="asset-name" className="text-sm font-medium text-neutral-700">
-                      에셋 이름
-                    </label>
-                    <input
-                      id="asset-name"
-                      type="text"
-                      value={assetName}
-                      onChange={(event) => setAssetName(event.target.value)}
-                      maxLength={200}
-                      autoFocus
-                      className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="asset-type" className="text-sm font-medium text-neutral-700">
-                      에셋 유형
-                    </label>
-                    <input
-                      id="asset-type"
-                      type="text"
-                      value={assetType}
-                      onChange={(event) => setAssetType(event.target.value)}
-                      maxLength={100}
-                      className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label htmlFor="asset-file" className="text-sm font-medium text-neutral-700">
-                      파일 (최대 100MB)
-                    </label>
-                    <input
-                      id="asset-file"
-                      type="file"
-                      onChange={(event) => setAssetFile(event.target.files?.[0] ?? null)}
-                      className="mt-1 w-full text-sm text-neutral-700 max-sm:min-h-11 max-sm:file:min-h-11"
-                    />
-                    {assetFile && assetFile.size > MAX_FILE_SIZE_BYTES && (
-                      <p className="mt-1 text-sm text-red-700">파일 크기가 100MB를 초과합니다.</p>
-                    )}
-                  </div>
-                </div>
-                {createError && <p className="mt-3 text-sm text-red-700">{createError}</p>}
-                <div className="mt-4 flex gap-3">
-                  <button
-                    type="submit"
-                    disabled={
-                      creatingAsset ||
-                      !assetName.trim() ||
-                      !assetType.trim() ||
-                      !assetFile ||
-                      assetFile.size > MAX_FILE_SIZE_BYTES
-                    }
-                    className="rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                  >
-                    {creatingAsset ? '업로드 중…' : '에셋 등록'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={creatingAsset}
-                    onClick={() => {
-                      setIsAddingAsset(false)
-                      setAssetName('')
-                      setAssetType('')
-                      setAssetFile(null)
-                      setCreateError(null)
-                    }}
-                    className="px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                  >
-                    취소
-                  </button>
-                </div>
-              </form>
             )}
+          </div>
+        </div>
+      </li>
+    )
+  }
 
-            <section className="mt-12">
-              <h2 className="text-xl font-medium">에셋</h2>
-              <div className="mt-4">
-                {assetsLoading && <p className="text-neutral-600">에셋을 불러오는 중…</p>}
-                {assetsError && <p className="text-red-700">{assetsError}</p>}
-                {!assetsLoading && !assetsError && assets.length === 0 && (
-                  <p className="text-neutral-600">아직 에셋이 없습니다.</p>
-                )}
-                {!assetsLoading && !assetsError && assets.length > 0 && (
-                  <ul className="space-y-3">
-                    {assets.map((asset) => (
-                      <li key={asset.id} className="rounded-md border border-neutral-200 px-4 py-3">
-                        <div className="flex flex-wrap items-center justify-between gap-4">
-                          <div className="min-w-0 flex-1 basis-full sm:basis-auto">
-                            <p className="font-medium">{asset.name}</p>
-                            <p className="mt-1 text-sm text-neutral-600">
-                              {asset.asset_type} - 등록일 {new Date(asset.created_at).toLocaleString('ko-KR')}
-                            </p>
-                            <p className="mt-1 text-sm text-neutral-600">
-                              {asset.storage_path
-                                ? `파일: ${asset.storage_path.split('/').pop()}`
-                                : '첨부 파일이 없습니다.'}
-                            </p>
-                          </div>
-                          {asset.storage_path && (
-                            <button
-                              type="button"
-                              disabled={downloadPendingId !== null}
-                              onClick={() => void handleOpenAssetFile(asset)}
-                              className="rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                            >
-                              {downloadPendingId === asset.id ? '여는 중…' : '다운로드'}
-                            </button>
-                          )}
-                        </div>
+  function renderPassportCard(asset: Asset) {
+    const passport = passportsByAssetId.get(asset.id)
+    const editing = editingPassportAssetId === asset.id
+    const { sources, derivatives } = getProvenanceSummary(asset.id, relations, assetNamesById)
+    return (
+      <article key={asset.id} className="card p-5" data-passport-card>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <span className="flex h-11 w-11 flex-none items-center justify-center rounded-xl bg-ivory-deep text-gold-dark">
+              <AssetKindIcon kind={classifyAsset(asset)} className="h-6 w-6" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="title-serif text-lg">{asset.name}</h3>
+              <p className="text-sm text-muted">{asset.asset_type}</p>
+            </div>
+          </div>
+          {passport && (
+            <span className={passport.is_public ? 'badge badge-success' : 'badge'}>
+              {passport.is_public ? '공개 중' : '비공개'}
+            </span>
+          )}
+        </div>
 
-                        <div className="mt-3 border-t border-neutral-200 pt-3">
-                          <div className="flex flex-wrap items-center justify-between gap-4">
-                            <h3 className="text-sm font-medium text-neutral-700">패스포트</h3>
-                            {editingPassportAssetId !== asset.id && (
-                              <button
-                                type="button"
-                                disabled={!passportsByAssetId.has(asset.id)}
-                                onClick={() => {
-                                  const passport = passportsByAssetId.get(asset.id)
-                                  if (passport) handleOpenPassportEditor(passport)
-                                }}
-                                className="text-sm text-neutral-700 underline-offset-4 hover:underline disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                              >
-                                패스포트 편집
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="mt-2 space-y-1 text-xs text-neutral-600">
-                            <p>{PASSPORT_PUBLIC_NOTICE}</p>
-                            <p>{PASSPORT_FILE_NOTICE}</p>
-                          </div>
-                          {passportsLoading && <p className="mt-2 text-sm text-neutral-600">패스포트를 불러오는 중…</p>}
-                          {passportsError && <p className="mt-2 text-sm text-red-700">{passportsError}</p>}
-                          {!passportsLoading && !passportsError && savedPassportAssetId === asset.id && (
-                            <p role="status" className="mt-2 text-sm text-green-700">패스포트가 저장되었습니다.</p>
-                          )}
-
-                          {!passportsLoading && !passportsError && editingPassportAssetId !== asset.id && (
-                            <div className="mt-2 text-sm text-neutral-700">
-                              <p>{passportsByAssetId.get(asset.id)?.data.statement || '작성된 창작자 설명이 없습니다.'}</p>
-                              <p className="mt-1 text-neutral-600">
-                                이용 조건: {passportsByAssetId.get(asset.id)?.data.license || '지정된 이용 조건이 없습니다.'}
-                              </p>
-                              {passportsByAssetId.get(asset.id) && (
-                                <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-                                  <span className={passportsByAssetId.get(asset.id)!.is_public ? 'text-green-700' : 'text-neutral-500'}>
-                                    {passportsByAssetId.get(asset.id)!.is_public ? '공개' : '비공개'}
-                                  </span>
-                                  <button type="button" className="underline max-sm:min-h-11 max-sm:min-w-11" onClick={() => void handleSetPassportVisibility(passportsByAssetId.get(asset.id)!, !passportsByAssetId.get(asset.id)!.is_public)}>
-                                    {passportsByAssetId.get(asset.id)!.is_public ? '비공개로 전환' : '공개하기'}
-                                  </button>
-                                  {passportsByAssetId.get(asset.id)!.is_public && (
-                                    <button type="button" className="underline max-sm:min-h-11 max-sm:min-w-11" onClick={() => void handleCopyPublicLink(passportsByAssetId.get(asset.id)!.public_id)}>
-                                      공개 링크 복사
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                              {passportsByAssetId.get(asset.id)?.is_public && publicLinkCopy &&
-                                publicLinkCopy.publicId === passportsByAssetId.get(asset.id)?.public_id && (
-                                  publicLinkCopy.copied ? (
-                                    <p role="status" className="mt-2 text-xs text-green-700">
-                                      링크가 복사되었습니다
-                                    </p>
-                                  ) : (
-                                    <div className="mt-2 space-y-2 text-xs">
-                                      <p role="alert" className="text-red-700">
-                                        링크를 복사하지 못했습니다. 아래 URL을 선택하여 직접 복사하거나 열어 주세요.
-                                      </p>
-                                      <label className="block">
-                                        <span className="text-neutral-600">공개 URL</span>
-                                        <input
-                                          type="text"
-                                          readOnly
-                                          value={publicLinkCopy.url}
-                                          onFocus={(event) => event.currentTarget.select()}
-                                          className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                                        />
-                                      </label>
-                                      <a
-                                        href={publicLinkCopy.url}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="text-neutral-600 underline"
-                                      >
-                                        공개 링크 열기
-                                      </a>
-                                    </div>
-                                  )
-                                )}
-                              {(() => {
-                                const { sources, derivatives } = getProvenanceSummary(asset.id, relations, assetNamesById)
-                                if (sources.length === 0 && derivatives.length === 0) {
-                                  return <p className="mt-1 text-neutral-600">아직 기록된 창작 출처가 없습니다.</p>
-                                }
-                                return (
-                                  <p className="mt-1 text-neutral-600">
-                                    {sources.length > 0 && `원본 에셋: ${sources.join(', ')}`}
-                                    {sources.length > 0 && derivatives.length > 0 && ' · '}
-                                    {derivatives.length > 0 && `파생 에셋: ${derivatives.join(', ')}`}
-                                  </p>
-                                )
-                              })()}
-                            </div>
-                          )}
-
-                          {editingPassportAssetId === asset.id && (
-                            <form onSubmit={handleSavePassport} className="mt-2 space-y-3">
-                              <div>
-                                <label htmlFor={`passport-statement-${asset.id}`} className="text-sm font-medium text-neutral-700">
-                                  창작자 설명
-                                </label>
-                                <textarea
-                                  id={`passport-statement-${asset.id}`}
-                                  aria-describedby={`passport-statement-help-${asset.id}`}
-                                  value={passportStatement}
-                                  onChange={(event) => setPassportStatement(event.target.value)}
-                                  rows={3}
-                                  className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                                />
-                                <p id={`passport-statement-help-${asset.id}`} className="mt-1 text-xs text-neutral-600">
-                                  작품의 창작 의도와 제작 과정을 적어 주세요. 예: "직접 녹음한 빗소리에 피아노 연주를 더해, 조용한 새벽의 분위기를 표현한 곡입니다."
-                                </p>
-                              </div>
-                              <div>
-                                <label htmlFor={`passport-license-${asset.id}`} className="text-sm font-medium text-neutral-700">
-                                  이용 조건
-                                </label>
-                                <input
-                                  id={`passport-license-${asset.id}`}
-                                  aria-describedby={`passport-license-help-${asset.id}`}
-                                  type="text"
-                                  value={passportLicense}
-                                  onChange={(event) => setPassportLicense(event.target.value)}
-                                  placeholder="예: 모든 권리 보유. 사용 전 창작자에게 문의해 주세요."
-                                  className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                                />
-                                <p id={`passport-license-help-${asset.id}`} className="mt-1 text-xs text-neutral-600">
-                                  다른 사람이 작품을 사용할 수 있는 조건을 적어 주세요. 예: "개인 감상만 허용하며, 재배포·상업적 이용은 사전 허락이 필요합니다." 본인이 권한을 가진 범위에서 실제 허용할 조건으로 작성해 주세요.
-                                </p>
-                              </div>
-                              <p className="text-xs text-neutral-600">
-                                저장만으로 비공개 패스포트가 공개되지는 않습니다. 이미 공개 중인 패스포트는 저장한 내용이 공개 링크에 바로 반영됩니다.
-                              </p>
-                              {passportSaveError && <p className="text-sm text-red-700">{passportSaveError}</p>}
-                              <div className="flex gap-3">
-                                <button
-                                  type="submit"
-                                  disabled={savingPassport}
-                                  className="rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                                >
-                                  {savingPassport ? '저장 중…' : '저장'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={savingPassport}
-                                  onClick={() => {
-                                    setEditingPassportAssetId(null)
-                                    setPassportSaveError(null)
-                                  }}
-                                  className="px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                                >
-                                  취소
-                                </button>
-                              </div>
-                            </form>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {downloadError && <p className="mt-3 text-sm text-red-700">{downloadError}</p>}
-              </div>
-            </section>
-
-            <section className="mt-12">
-              <h2 className="text-xl font-medium">작업 기록</h2>
-              <div className="mt-4">
-                {timelineLoading && <p className="text-neutral-600">작업 기록을 불러오는 중…</p>}
-                {timelineError && <p className="text-red-700">{timelineError}</p>}
-                {!timelineLoading && !timelineError && timeline.length === 0 && (
-                  <p className="text-neutral-600">아직 작업 기록이 없습니다.</p>
-                )}
-                {!timelineLoading && !timelineError && timeline.length > 0 && (
-                  <ol className="space-y-3">
-                    {timeline.map((event) => (
-                      <li key={event.id} className="rounded-md border border-neutral-200 px-4 py-3">
-                        <p className="font-medium">{assetNamesById.get(event.asset_id) ?? '알 수 없는 에셋'}</p>
-                        <p className="mt-1 text-sm text-neutral-600">
-                          {event.event_type === ASSET_CREATED_EVENT_TYPE ? '에셋 등록' : `기타 작업 (${event.event_type})`} - {new Date(event.created_at).toLocaleString('ko-KR')}
-                        </p>
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </div>
-            </section>
-
-            <section className="mt-12">
-              <h2 className="text-xl font-medium">관계도</h2>
-              {!assetsLoading && !assetsError && !relationsLoading && !relationsError && (
-                <AssetGraph assets={assets} relations={relations} />
-              )}
-            </section>
-
-            <section className="mt-12">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-xl font-medium">원본·파생 관계</h2>
-                {assets.length >= 2 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAddingRelation(true)
-                      setRelationCreateError(null)
-                    }}
-                    className="rounded-md border border-neutral-300 px-4 py-2 text-sm text-neutral-700 max-sm:min-h-11 max-sm:min-w-11"
-                  >
-                    관계 추가
-                  </button>
-                )}
-              </div>
-
-              {assets.length < 2 && (
-                <p className="mt-4 text-neutral-600">관계를 추가하려면 에셋이 2개 이상 필요합니다.</p>
-              )}
-
-              {isAddingRelation && assets.length >= 2 && (
-                <form
-                  onSubmit={handleCreateRelation}
-                  className="mt-4 max-w-xl rounded-md border border-neutral-200 p-4"
-                >
-                  <div>
-                    <label htmlFor="derived-asset" className="text-sm font-medium text-neutral-700">
-                      파생 에셋
-                    </label>
-                    <select
-                      id="derived-asset"
-                      value={derivedAssetId}
-                      onChange={(event) => setDerivedAssetId(event.target.value)}
-                      className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                    >
-                      <option value="">에셋을 선택해 주세요</option>
-                      {assets.map((asset) => (
-                        <option key={asset.id} value={asset.id} disabled={asset.id === sourceAssetId}>
-                          {asset.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <p className="mt-3 text-sm text-neutral-600">아래 원본 에셋을 바탕으로 제작</p>
-                  <div className="mt-3">
-                    <label htmlFor="source-asset" className="text-sm font-medium text-neutral-700">
-                      원본 에셋
-                    </label>
-                    <select
-                      id="source-asset"
-                      value={sourceAssetId}
-                      onChange={(event) => setSourceAssetId(event.target.value)}
-                      className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm"
-                    >
-                      <option value="">에셋을 선택해 주세요</option>
-                      {assets.map((asset) => (
-                        <option key={asset.id} value={asset.id} disabled={asset.id === derivedAssetId}>
-                          {asset.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {relationCreateError && <p className="mt-3 text-sm text-red-700">{relationCreateError}</p>}
-                  <div className="mt-4 flex gap-3">
-                    <button
-                      type="submit"
-                      disabled={
-                        creatingRelation ||
-                        !derivedAssetId ||
-                        !sourceAssetId ||
-                        derivedAssetId === sourceAssetId
-                      }
-                      className="rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                    >
-                      {creatingRelation ? '만드는 중…' : '관계 만들기'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={creatingRelation}
-                      onClick={() => {
-                        setIsAddingRelation(false)
-                        setDerivedAssetId('')
-                        setSourceAssetId('')
-                        setRelationCreateError(null)
-                      }}
-                      className="px-3 py-2 text-sm text-neutral-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                    >
-                      취소
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              <div className="mt-4">
-                {relationsLoading && <p className="text-neutral-600">원본·파생 관계를 불러오는 중…</p>}
-                {relationsError && <p className="text-red-700">{relationsError}</p>}
-                {relationDeleteError && <p role="alert" className="mb-3 text-sm text-red-700">{relationDeleteError}</p>}
-                {!relationsLoading && !relationsError && relations.length === 0 && (
-                  <p className="text-neutral-600">아직 원본·파생 관계가 없습니다.</p>
-                )}
-                {!relationsLoading && !relationsError && relations.length > 0 && (
-                  <ul className="space-y-3">
-                    {relations.map((relation) => (
-                      <li key={relation.id} className="rounded-md border border-neutral-200 px-4 py-3">
-                        <p className="font-medium">
-                          {assetNamesById.get(relation.from_asset_id) ?? '알 수 없는 에셋'}
-                        </p>
-                        <p className="mt-1 text-sm text-neutral-600">아래 원본 에셋을 바탕으로 제작</p>
-                        <p className="font-medium">{assetNamesById.get(relation.to_asset_id) ?? '알 수 없는 에셋'}</p>
-                        <p className="mt-1 text-sm text-neutral-600">
-                          등록일 {new Date(relation.created_at).toLocaleString('ko-KR')}
-                        </p>
-                        {relation.relation_type === DERIVED_FROM_RELATION_TYPE && (
-                          <button
-                            type="button"
-                            disabled={deletingRelationId !== null || creatingRelation || assetsLoading || assetsError !== null}
-                            onClick={() => void handleDeleteRelation(relation)}
-                            className="mt-3 rounded-md border border-red-300 px-3 py-2 text-sm text-red-700 disabled:text-neutral-400 max-sm:min-h-11 max-sm:min-w-11"
-                          >
-                            {deletingRelationId === relation.id ? '삭제 중…' : '관계 삭제'}
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </section>
-          </>
+        {savedPassportAssetId === asset.id && (
+          <p role="status" className="mt-3 flex items-center gap-2 text-sm font-semibold text-success">
+            <IconCheck className="h-4 w-4" />
+            패스포트가 저장되었습니다.
+          </p>
         )}
-      </div>
-      <article className="project-print-report" aria-label="소유자용 프로젝트 전체 보고서">
-        {!canPrintReport ? (
-          <p>보고서를 인쇄할 수 없습니다. 조회와 저장 작업이 완료되었는지 작업공간에서 확인해 주세요.</p>
-        ) : (
-          <>
-            <header>
-              <p>BAIKAL Creator Vault · 소유자용 전체 보고서 · 비공개 포함</p>
-              <h1>{project.name}</h1>
-              <p>출력일: <time ref={reportDateRef}>{new Date().toLocaleString('ko-KR')}</time></p>
-              <p>등록 에셋·버전: {assets.length}개 / 관계: {relations.length}개</p>
-              <p>진행 중인 프로젝트의 현재 저장 내용입니다. 각 에셋을 하나의 등록 항목으로 집계하며, 별도 버전 번호나 완성 여부를 추정하지 않습니다.</p>
-            </header>
-            <section>
-              <h2>전체 에셋 목록</h2>
-              {reportAssets.length === 0 ? <p>아직 등록된 에셋이 없습니다.</p> : (
-                <table>
-                  <thead><tr><th scope="col">항목</th><th scope="col">에셋 이름</th><th scope="col">유형</th><th scope="col">등록일</th></tr></thead>
-                  <tbody>
-                    {reportAssets.map((asset, index) => (
-                      <tr key={asset.id}>
-                        <td>{index + 1}</td><td>{asset.name}</td><td>{asset.asset_type}</td>
-                        <td>{new Date(asset.created_at).toLocaleString('ko-KR')}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+
+        {!editing && (
+          <div className="mt-4 space-y-3 text-[0.9375rem]">
+            <div>
+              <p className="text-xs font-semibold text-gold-dark">창작자 설명</p>
+              <p className={`mt-0.5 whitespace-pre-wrap ${passport?.data.statement ? 'font-serif' : 'text-muted'}`}>
+                {passport?.data.statement || '작성된 창작자 설명이 없습니다.'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-gold-dark">이용 조건</p>
+              <p className={`mt-0.5 ${passport?.data.license ? '' : 'text-muted'}`}>
+                {passport?.data.license || '지정된 이용 조건이 없습니다.'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs font-semibold text-gold-dark">창작 출처</p>
+              {sources.length === 0 && derivatives.length === 0 ? (
+                <p className="mt-0.5 text-muted">아직 기록된 창작 출처가 없습니다.</p>
+              ) : (
+                <p className="mt-0.5 text-muted">
+                  {sources.length > 0 && `원본 에셋: ${sources.join(', ')}`}
+                  {sources.length > 0 && derivatives.length > 0 && ' · '}
+                  {derivatives.length > 0 && `파생 에셋: ${derivatives.join(', ')}`}
+                </p>
               )}
-            </section>
-            <section>
-              <h2>원작·파생 관계</h2>
-              {relations.length === 0 ? <p>아직 등록된 관계가 없습니다.</p> : (
-                <ul>
-                  {relations.map((relation) => (
-                    <li key={relation.id}>
-                      {relation.relation_type === DERIVED_FROM_RELATION_TYPE
-                        ? <>원본: {assetNamesById.get(relation.to_asset_id)} → 파생: {assetNamesById.get(relation.from_asset_id)}</>
-                        : <>{assetNamesById.get(relation.from_asset_id)} → {assetNamesById.get(relation.to_asset_id)} (관계 유형: {relation.relation_type})</>}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-            <section>
-              <h2>버전별 제작자료·음원 정보와 Passport</h2>
-              <p>등록된 에셋 이름·유형·첨부 여부만 표시합니다. 재생시간·코덱 등 별도 저장되지 않은 음원 정보는 추정하지 않습니다.</p>
-              {reportAssets.map((asset, index) => {
-                const passport = passportsByAssetId.get(asset.id)!
-                const { sources, derivatives } = getProvenanceSummary(asset.id, relations, assetNamesById)
-                return (
-                  <table key={asset.id} className="print-asset">
-                    <thead>
-                      <tr><th scope="col"><h3>{index + 1}. {asset.name}</h3></th></tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td>
-                          <dl>
-                            <dt>제작자료·음원 유형</dt><dd>{asset.asset_type}</dd>
-                            <dt>파일 첨부</dt><dd>{asset.storage_path ? '첨부됨 (원본 파일 비공개)' : '첨부 파일 없음'}</dd>
-                            <dt>원본</dt><dd>{sources.length ? sources.join(', ') : '원본 관계 미등록'}</dd>
-                            <dt>파생</dt><dd>{derivatives.length ? derivatives.join(', ') : '파생 관계 미등록'}</dd>
-                            <dt>Passport 공개 상태</dt><dd>{passport.is_public ? '공개' : '비공개'}</dd>
-                            <dt>창작자 설명</dt><dd>{passport.data.statement || '작성된 창작자 설명이 없습니다.'}</dd>
-                            <dt>이용 조건</dt><dd>{passport.data.license || '지정된 이용 조건이 없습니다.'}</dd>
-                          </dl>
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                )
-              })}
-            </section>
-          </>
+            </div>
+          </div>
+        )}
+
+        {!editing && (
+          <div className="mt-5 flex flex-wrap gap-2 border-t border-line pt-4">
+            <button
+              type="button"
+              disabled={!passport}
+              onClick={() => {
+                if (passport) handleOpenPassportEditor(passport)
+              }}
+              className="btn btn-secondary btn-sm"
+            >
+              <IconPencil className="h-4 w-4" />
+              패스포트 편집
+            </button>
+            {passport && (
+              <button
+                type="button"
+                disabled={updatingVisibility}
+                className={passport.is_public ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'}
+                onClick={() => void handleSetPassportVisibility(passport, !passport.is_public)}
+              >
+                {passport.is_public ? '비공개로 전환' : '공개하기'}
+              </button>
+            )}
+            {passport?.is_public && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleCopyPublicLink(passport.public_id)}
+                >
+                  <IconLink className="h-4 w-4" />
+                  공개 링크 복사
+                </button>
+                <a
+                  href={`/p/${passport.public_id}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-ghost btn-sm"
+                >
+                  공개 페이지 열기
+                </a>
+              </>
+            )}
+          </div>
+        )}
+
+        {!editing && passport?.is_public && publicLinkCopy && publicLinkCopy.publicId === passport.public_id && (
+          publicLinkCopy.copied ? (
+            <p role="status" className="mt-3 flex items-center gap-2 text-sm font-semibold text-success">
+              <IconCheck className="h-4 w-4" />
+              링크가 복사되었습니다
+            </p>
+          ) : (
+            <div className="mt-3 space-y-2 text-sm">
+              <p role="alert" className="text-danger">
+                링크를 복사하지 못했습니다. 아래 URL을 선택하여 직접 복사하거나 열어 주세요.
+              </p>
+              <label className="block">
+                <span className="field-label">공개 URL</span>
+                <input
+                  type="text"
+                  readOnly
+                  value={publicLinkCopy.url}
+                  onFocus={(event) => event.currentTarget.select()}
+                  className="field"
+                />
+              </label>
+              <a href={publicLinkCopy.url} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm">
+                공개 링크 열기
+              </a>
+            </div>
+          )
+        )}
+
+        {editing && (
+          <form onSubmit={handleSavePassport} className="mt-4 space-y-4">
+            <div>
+              <label htmlFor={`passport-statement-${asset.id}`} className="field-label">
+                창작자 설명
+              </label>
+              <textarea
+                id={`passport-statement-${asset.id}`}
+                aria-describedby={`passport-statement-help-${asset.id}`}
+                value={passportStatement}
+                onChange={(event) => setPassportStatement(event.target.value)}
+                rows={4}
+                className="field"
+              />
+              <p id={`passport-statement-help-${asset.id}`} className="field-help">
+                작품의 창작 의도와 제작 과정을 적어 주세요. 예: "직접 녹음한 빗소리에 피아노 연주를 더해, 조용한 새벽의 분위기를 표현한 곡입니다."
+              </p>
+            </div>
+            <div>
+              <label htmlFor={`passport-license-${asset.id}`} className="field-label">
+                이용 조건
+              </label>
+              <input
+                id={`passport-license-${asset.id}`}
+                aria-describedby={`passport-license-help-${asset.id}`}
+                type="text"
+                value={passportLicense}
+                onChange={(event) => setPassportLicense(event.target.value)}
+                placeholder="예: 모든 권리 보유. 사용 전 창작자에게 문의해 주세요."
+                className="field"
+              />
+              <p id={`passport-license-help-${asset.id}`} className="field-help">
+                다른 사람이 작품을 사용할 수 있는 조건을 적어 주세요. 예: "개인 감상만 허용하며, 재배포·상업적 이용은 사전 허락이 필요합니다." 본인이 권한을 가진 범위에서 실제 허용할 조건으로 작성해 주세요.
+              </p>
+            </div>
+            <p className="text-sm text-muted">
+              저장만으로 비공개 패스포트가 공개되지는 않습니다. 이미 공개 중인 패스포트는 저장한 내용이 공개 링크에 바로 반영됩니다.
+            </p>
+            {passportSaveError && <p role="alert" className="text-[0.9375rem] text-danger">{passportSaveError}</p>}
+            <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                disabled={savingPassport}
+                onClick={() => {
+                  setEditingPassportAssetId(null)
+                  setPassportSaveError(null)
+                }}
+                className="btn btn-secondary"
+              >
+                취소
+              </button>
+              <button type="submit" disabled={savingPassport} className="btn btn-primary">
+                {savingPassport ? '저장 중…' : '저장'}
+              </button>
+            </div>
+          </form>
         )}
       </article>
-    </main>
+    )
+  }
+
+  return (
+    <div lang="ko" className="project-workspace min-h-dvh bg-ivory text-navy [overflow-wrap:anywhere]">
+      <div className="workspace-screen" inert={dialogOpen}>
+        <AppHeader />
+        <main id="main" className="mx-auto max-w-6xl px-4 pb-20 sm:px-8">
+          <nav aria-label="현재 위치" className="flex flex-wrap items-center gap-1 pt-3 text-sm text-muted">
+            <Link to="/projects" className="inline-flex min-h-11 items-center gap-1 font-semibold text-gold-dark hover:underline">
+              <span aria-hidden="true">←</span> 프로젝트 목록
+            </Link>
+            {project && !workspaceError && (
+              <>
+                <span aria-hidden="true">/</span>
+                <span aria-current="page" className="min-w-0 font-semibold text-navy">{project.name}</span>
+              </>
+            )}
+          </nav>
+
+          {workspaceLoading && (
+            <div className="mt-2 space-y-4">
+              <LoadingBlock label="작업 공간을 불러오는 중…" rows={1} />
+              <div aria-hidden="true" className="skeleton h-56" />
+            </div>
+          )}
+          {workspaceError && (
+            <div className="mt-4">
+              <ErrorState message={workspaceError} onRetry={() => setReloadKey((key) => key + 1)} />
+            </div>
+          )}
+
+          {!workspaceLoading && !workspaceError && project && nameParts && (
+            <>
+              <section aria-label="프로젝트 요약" className="card mt-2 overflow-hidden">
+                <div className="grid grid-cols-1 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+                  <div className={`relative aspect-[16/7] bg-navy sm:aspect-[16/9] md:aspect-auto md:min-h-44 ${activeTab !== 'overview' ? 'hidden sm:block' : ''}`}>
+                    {coverUrl ? (
+                      <img src={coverUrl} alt={`${nameParts.title} 대표 이미지`} className="absolute inset-0 h-full w-full object-contain" />
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center bg-navy-soft">
+                        <BrandMark className="h-16 w-16 opacity-60" />
+                      </div>
+                    )}
+                  </div>
+                  <div className={`flex min-w-0 flex-col p-4 sm:p-5 ${activeTab !== 'overview' ? 'py-3' : ''}`}>
+                    {nameParts.code && <p className="eyebrow">{nameParts.code}</p>}
+                    <h1 className="title-serif mt-1 text-2xl sm:text-3xl">{nameParts.title}</h1>
+                    {project.created_at && <p className={`mt-1 text-sm text-muted ${activeTab !== 'overview' ? 'hidden sm:block' : ''}`}>등록일 {formatDate(project.created_at)}</p>}
+                    <dl className={`mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 ${activeTab !== 'overview' ? 'hidden sm:grid' : ''}`}>
+                      {stats.map((stat) => (
+                        <div key={stat.label} className="flex flex-col-reverse rounded-xl bg-ivory px-2 py-2 text-center">
+                          <dt className="text-xs font-semibold text-muted">{stat.label}</dt>
+                          <dd className="font-display text-2xl font-semibold leading-none">{stat.value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <div className={`mt-3 ${activeTab !== 'overview' ? 'hidden sm:block' : ''}`}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingAsset(true)
+                          setCreateError(null)
+                        }}
+                        className="btn btn-primary w-full sm:w-auto"
+                      >
+                        <IconPlus className="h-5 w-5" />
+                        에셋 추가
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <div className="sticky top-[65px] z-20 -mx-4 mt-3 border-b border-line bg-ivory/95 px-4 backdrop-blur sm:-mx-8 sm:px-8">
+                <div role="tablist" aria-label="프로젝트 작업공간" className="flex overflow-x-auto">
+                  {TABS.map((tab, index) => {
+                    const count = tabCounts[tab.id]
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        id={`tab-${tab.id}`}
+                        aria-selected={activeTab === tab.id}
+                        aria-controls={`panel-${tab.id}`}
+                        tabIndex={activeTab === tab.id ? 0 : -1}
+                        onClick={() => setActiveTab(tab.id)}
+                        onKeyDown={(event) => handleTabKeyDown(event, index)}
+                        className="tab"
+                      >
+                        <tab.Icon className="hidden h-[18px] w-[18px] sm:block" />
+                        {tab.label}
+                        {typeof count === 'number' && <span className="badge hidden sm:inline-flex">{count}</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="mt-6">
+                <section {...panel('overview')} className="space-y-6">
+                  <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+                    <div className="card p-5">
+                      <CardHeading title="주요 에셋" onMore={() => setActiveTab('assets')} moreLabel="전체 보기" />
+                      <div className="mt-4">
+                        {assetsLoading && <LoadingBlock label="에셋을 불러오는 중…" rows={2} />}
+                        {assetsError && <ErrorState message={assetsError} onRetry={() => void refreshAssetsAndTimeline()} />}
+                        {assetsReady && assets.length === 0 && <p className="text-muted">아직 에셋이 없습니다.</p>}
+                        {assetsReady && assets.length > 0 && (
+                          <ul className="divide-y divide-line">
+                            {sortedAssets.slice(0, 4).map((asset) => (
+                              <li key={asset.id} className="flex items-center gap-3 py-3 first:pt-0 last:pb-0">
+                                {previewUrls[asset.id] ? (
+                                  <img src={previewUrls[asset.id]} alt="" className="h-11 w-11 flex-none rounded-lg object-cover" />
+                                ) : (
+                                  <span className="flex h-11 w-11 flex-none items-center justify-center rounded-lg bg-ivory-deep text-gold-dark">
+                                    <AssetKindIcon kind={classifyAsset(asset)} className="h-5 w-5" />
+                                  </span>
+                                )}
+                                <span className="min-w-0">
+                                  <span className="title-serif block truncate text-[0.9375rem]">{asset.name}</span>
+                                  <span className="block text-xs text-muted">{asset.asset_type}</span>
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="card p-5">
+                      <CardHeading title="창작 관계" onMore={() => setActiveTab('relations')} moreLabel="전체 보기" />
+                      <div className="mt-4">
+                        {relationsLoading && <LoadingBlock label="원본·파생 관계를 불러오는 중…" rows={2} />}
+                        {relationsError && <ErrorState message={relationsError} onRetry={() => void loadRelations()} />}
+                        {relationsReady && relations.length === 0 && <p className="text-muted">아직 원본·파생 관계가 없습니다.</p>}
+                        {relationsReady && relations.length > 0 && (
+                          <ul className="space-y-3">
+                            {relations.slice(0, 3).map((relation) => {
+                              const isDerived = relation.relation_type === DERIVED_FROM_RELATION_TYPE
+                              const fromName = assetNamesById.get(relation.from_asset_id) ?? '알 수 없는 에셋'
+                              const toName = assetNamesById.get(relation.to_asset_id) ?? '알 수 없는 에셋'
+                              return (
+                                <li key={relation.id} className="flex items-center gap-2 text-sm">
+                                  <span className="min-w-0 flex-1 truncate font-semibold">{isDerived ? toName : fromName}</span>
+                                  <IconArrowRight className="h-4 w-4 flex-none text-gold-dark" />
+                                  <span className="min-w-0 flex-1 truncate font-semibold">{isDerived ? fromName : toName}</span>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        )}
+                        {relationsReady && relations.length > 0 && (
+                          <p className="mt-3 text-xs text-muted">원본 → 파생 순서로 표시합니다.</p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="card p-5">
+                      <CardHeading title="Passport 현황" onMore={() => setActiveTab('passports')} moreLabel="전체 보기" />
+                      <div className="mt-4">
+                        {passportsLoading && <LoadingBlock label="패스포트를 불러오는 중…" rows={2} />}
+                        {passportsError && <ErrorState message={passportsError} onRetry={() => void loadPassports(assets)} />}
+                        {passportsReady && passports.length === 0 && <p className="text-muted">에셋을 등록하면 Passport가 만들어집니다.</p>}
+                        {passportsReady && passports.length > 0 && (
+                          <dl className="grid grid-cols-2 gap-3 text-center">
+                            <div className="flex flex-col-reverse rounded-xl bg-ivory px-3 py-3">
+                              <dt className="text-xs font-semibold text-muted">공개</dt>
+                              <dd className="font-display text-3xl font-semibold leading-none">{publicPassportCount}</dd>
+                            </div>
+                            <div className="flex flex-col-reverse rounded-xl bg-ivory px-3 py-3">
+                              <dt className="text-xs font-semibold text-muted">비공개</dt>
+                              <dd className="font-display text-3xl font-semibold leading-none">{passports.length - publicPassportCount}</dd>
+                            </div>
+                          </dl>
+                        )}
+                        {passportsReady && publicPassportCount > 0 && (
+                          <div className="mt-4">
+                            <p className="text-xs font-semibold text-gold-dark">공개 중인 Passport</p>
+                            <ul className="mt-2 space-y-1.5 text-sm">
+                              {sortedAssets
+                                .filter((asset) => passportsByAssetId.get(asset.id)?.is_public)
+                                .slice(0, 3)
+                                .map((asset) => (
+                                  <li key={asset.id} className="flex items-center gap-2">
+                                    <IconCheck className="h-4 w-4 flex-none text-success" />
+                                    <span className="min-w-0 truncate">{asset.name}</span>
+                                  </li>
+                                ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="card p-5">
+                    <h3 className="title-serif text-lg">작업 기록</h3>
+                    <div className="mt-4">
+                      {timelineLoading && <LoadingBlock label="작업 기록을 불러오는 중…" rows={2} />}
+                      {timelineError && <ErrorState message={timelineError} onRetry={() => void loadTimeline(assets)} />}
+                      {!timelineLoading && !timelineError && timeline.length === 0 && (
+                        <p className="text-muted">아직 작업 기록이 없습니다.</p>
+                      )}
+                      {!timelineLoading && !timelineError && timeline.length > 0 && (
+                        <ol className="max-h-80 divide-y divide-line overflow-y-auto">
+                          {timeline.map((event) => (
+                            <li key={event.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 first:pt-0 last:pb-0">
+                              <p className="min-w-0">
+                                <span className="font-semibold">{assetNamesById.get(event.asset_id) ?? '알 수 없는 에셋'}</span>
+                                <span className="ml-2 text-sm text-muted">
+                                  {event.event_type === ASSET_CREATED_EVENT_TYPE ? '에셋 등록' : `기타 작업 (${event.event_type})`}
+                                </span>
+                              </p>
+                              <p className="text-sm text-muted">{formatDateTime(event.created_at)}</p>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  </div>
+                </section>
+
+                <section {...panel('assets')} className="space-y-6">
+                  <PanelHeading
+                    title="에셋"
+                    description="작품과 제작 자료를 유형별로 확인하고 다운로드합니다."
+                    action={
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingAsset(true)
+                          setCreateError(null)
+                        }}
+                        className="btn btn-primary"
+                      >
+                        <IconPlus className="h-5 w-5" />
+                        에셋 추가
+                      </button>
+                    }
+                  />
+                  {assetsLoading && <LoadingBlock label="에셋을 불러오는 중…" />}
+                  {assetsError && <ErrorState message={assetsError} onRetry={() => void refreshAssetsAndTimeline()} />}
+                  {assetsReady && assets.length === 0 && (
+                    <EmptyState
+                      title="아직 에셋이 없습니다."
+                      description="작품 이미지, 가사, 문서, 음원 파일을 등록해 창작 기록을 시작해 보세요."
+                    />
+                  )}
+                  {assetsReady && assetGroups.map((group) => (
+                    <div key={group.kind}>
+                      <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-gold-dark">
+                        <AssetKindIcon kind={group.kind} className="h-5 w-5" />
+                        {ASSET_KIND_LABEL[group.kind]}
+                        <span className="badge">{group.items.length}</span>
+                      </h3>
+                      <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                        {group.items.map((asset) => {
+                          const { sources, derivatives } = getProvenanceSummary(asset.id, relations, assetNamesById)
+                          return (
+                            <li key={asset.id}>
+                              <AssetCard
+                                asset={asset}
+                                previewUrl={previewUrls[asset.id]}
+                                passport={passportsByAssetId.get(asset.id)}
+                                sources={sources}
+                                derivatives={derivatives}
+                                downloading={downloadPendingId === asset.id}
+                                downloadDisabled={downloadPendingId !== null}
+                                onDownload={() => void handleOpenAssetFile(asset)}
+                              />
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    </div>
+                  ))}
+                  {downloadError && <p role="alert" className="text-[0.9375rem] text-danger">{downloadError}</p>}
+                </section>
+
+                <section {...panel('relations')} className="space-y-6">
+                  <PanelHeading
+                    title="창작 관계"
+                    description="원본 에셋에서 파생된 에셋으로 이어지는 창작 출처를 보여줍니다."
+                    action={
+                      assets.length >= 2 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsAddingRelation(true)
+                            setRelationCreateError(null)
+                          }}
+                          className="btn btn-primary"
+                        >
+                          <IconPlus className="h-5 w-5" />
+                          관계 추가
+                        </button>
+                      ) : undefined
+                    }
+                  />
+                  {assets.length < 2 && !assetsLoading && (
+                    <p className="text-muted">관계를 추가하려면 에셋이 2개 이상 필요합니다.</p>
+                  )}
+                  {(relationsLoading || assetsLoading) && <LoadingBlock label="원본·파생 관계를 불러오는 중…" rows={2} />}
+                  {relationsError && <ErrorState message={relationsError} onRetry={() => void loadRelations()} />}
+                  {assetsError && <ErrorState message={assetsError} onRetry={() => void refreshAssetsAndTimeline()} />}
+                  {relationDeleteError && <ErrorState message={relationDeleteError} />}
+                  {relationsReady && assetsReady && relations.length === 0 && (
+                    <EmptyState
+                      title="아직 원본·파생 관계가 없습니다."
+                      description="관계를 추가하면 창작 출처를 관계도로 볼 수 있습니다."
+                    />
+                  )}
+                  {relationsReady && assetsReady && graphModel.edges.length > 0 && (
+                    <div>
+                      <h3 className="mb-3 text-sm font-semibold text-gold-dark">관계도</h3>
+                      {graphModel.cycleDetected && (
+                        <p className="mb-3 text-sm text-danger">창작 출처에 순환 관계가 감지되어 가장 아래 단계에 표시했습니다.</p>
+                      )}
+                      <RelationGraph assets={assets} relations={relations} />
+                      <RelationLineage assets={assets} relations={relations} />
+                    </div>
+                  )}
+                  {relationsReady && assetsReady && graphModel.edges.length > 0 && graphModel.unconnectedAssets.length > 0 && (
+                    <div>
+                      <h3 className="mb-2 text-sm font-semibold text-gold-dark">연결되지 않은 에셋</h3>
+                      <ul className="flex flex-wrap gap-2">
+                        {graphModel.unconnectedAssets.map((asset) => (
+                          <li key={asset.id} className="badge px-3 py-1.5 text-sm">
+                            <span className="font-semibold text-navy">{asset.name}</span>
+                            <span>{asset.asset_type}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {relationsReady && relations.length > 0 && (
+                    <div>
+                      <h3 className="mb-3 text-sm font-semibold text-gold-dark">원본 → 파생 목록</h3>
+                      <ul className="space-y-3">{relations.map((relation) => renderRelationRow(relation))}</ul>
+                    </div>
+                  )}
+                </section>
+
+                <section {...panel('passports')} className="space-y-6">
+                  <PanelHeading
+                    title="Passport"
+                    description={passportsReady ? `공개 ${publicPassportCount}개 · 비공개 ${passports.length - publicPassportCount}개` : undefined}
+                  />
+                  <div className="rounded-2xl border border-[#e0cd9f] bg-[#fbf6e8] p-4 text-[0.9375rem]">
+                    <p className="font-semibold">공개 전에 확인해 주세요</p>
+                    <p className="mt-1 text-muted">
+                      패스포트를 공개하면 링크를 아는 사람은 로그인 없이 창작자 설명·이용 조건을 볼 수 있습니다. 원본 파일은 공개되지 않습니다.
+                    </p>
+                    <details className="mt-2">
+                      <summary className="inline-flex min-h-11 cursor-pointer items-center font-semibold text-gold-dark">
+                        공개 범위 자세히 보기
+                      </summary>
+                      <div className="space-y-2 pb-1 text-sm text-muted">
+                        <p>{PASSPORT_PUBLIC_NOTICE}</p>
+                        <p>{PASSPORT_FILE_NOTICE}</p>
+                      </div>
+                    </details>
+                  </div>
+                  {passportsLoading && <LoadingBlock label="패스포트를 불러오는 중…" />}
+                  {passportsError && <ErrorState message={passportsError} onRetry={() => void loadPassports(assets)} />}
+                  {!passportsLoading && assets.length === 0 && !assetsLoading && (
+                    <EmptyState title="아직 에셋이 없습니다." description="에셋을 등록하면 에셋별 Passport가 자동으로 만들어집니다." />
+                  )}
+                  {!passportsLoading && assets.length > 0 && (
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">{sortedAssets.map((asset) => renderPassportCard(asset))}</div>
+                  )}
+                </section>
+
+                <section {...panel('report')} className="space-y-6">
+                  <PanelHeading title="보고서" description="프로젝트의 현재 저장 내용을 A4 보고서로 출력하거나 PDF로 저장합니다." />
+                  <div className="card p-5 sm:p-6">
+                    <h3 className="title-serif text-lg">소유자용 전체 보고서</h3>
+                    <ul className="mt-3 grid gap-2 text-[0.9375rem] text-muted sm:grid-cols-2">
+                      <li>· 표지: 프로젝트 이름, 에셋·관계·공개 Passport 수</li>
+                      <li>· 전체 에셋 목록</li>
+                      <li>· 원작·파생 관계</li>
+                      <li>· 에셋별 Passport (비공개 포함)</li>
+                    </ul>
+                    <p id="report-status" role="status" className="mt-4 text-sm text-muted">{reportStatus}</p>
+                    <p className="mt-1 text-sm text-muted">
+                      인쇄창에서 A4와 PDF 저장을 선택하세요. 브라우저 머리글·바닥글은 꺼 주세요. 등록된 원작 이미지가 있으면 표지에 대표 이미지로 포함됩니다.
+                    </p>
+                    <div className="mt-5">
+                      <button
+                        type="button"
+                        disabled={!canPrintReport}
+                        aria-describedby="report-status"
+                        onClick={() => {
+                          if (canPrintReport) window.print()
+                        }}
+                        className="btn btn-navy w-full sm:w-auto"
+                      >
+                        <IconPrint className="h-5 w-5" />
+                        전체 보고서 인쇄 / PDF 저장
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </>
+          )}
+        </main>
+      </div>
+
+      {isAddingAsset && (
+        <Modal title="에셋 추가" titleId="add-asset-title" onClose={closeAssetForm} busy={creatingAsset}>
+          <form onSubmit={handleCreateAsset} className="space-y-4">
+            <div>
+              <label htmlFor="asset-name" className="field-label">
+                에셋 이름
+              </label>
+              <input
+                id="asset-name"
+                type="text"
+                value={assetName}
+                onChange={(event) => setAssetName(event.target.value)}
+                maxLength={200}
+                autoFocus
+                className="field"
+              />
+            </div>
+            <div>
+              <label htmlFor="asset-type" className="field-label">
+                에셋 유형
+              </label>
+              <input
+                id="asset-type"
+                type="text"
+                list="asset-type-options"
+                value={assetType}
+                onChange={(event) => setAssetType(event.target.value)}
+                maxLength={100}
+                className="field"
+              />
+              <datalist id="asset-type-options">
+                {[...new Set([...COMMON_ASSET_TYPES, ...assets.map((asset) => asset.asset_type)])].map((type) => (
+                  <option key={type} value={type} />
+                ))}
+              </datalist>
+            </div>
+            <div>
+              <label htmlFor="asset-file" className="field-label">
+                파일 (최대 100MB)
+              </label>
+              <input
+                id="asset-file"
+                type="file"
+                onChange={(event) => setAssetFile(event.target.files?.[0] ?? null)}
+                className="field file:mr-3 file:min-h-9 file:rounded-lg file:border-0 file:bg-ivory-deep file:px-3 file:font-semibold file:text-navy"
+              />
+              {assetFile && assetFile.size > MAX_FILE_SIZE_BYTES && (
+                <p className="mt-1 text-sm text-danger">파일 크기가 100MB를 초과합니다.</p>
+              )}
+            </div>
+            {createError && <p role="alert" className="text-[0.9375rem] text-danger">{createError}</p>}
+            <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
+              <button type="button" disabled={creatingAsset} onClick={closeAssetForm} className="btn btn-secondary">
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  creatingAsset ||
+                  !assetName.trim() ||
+                  !assetType.trim() ||
+                  !assetFile ||
+                  assetFile.size > MAX_FILE_SIZE_BYTES
+                }
+                className="btn btn-primary"
+              >
+                {creatingAsset ? '업로드 중…' : '에셋 등록'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {isAddingRelation && assets.length >= 2 && (
+        <Modal title="관계 추가" titleId="add-relation-title" onClose={closeRelationForm} busy={creatingRelation}>
+          <form onSubmit={handleCreateRelation} className="space-y-4">
+            <p className="text-sm text-muted">원본 에셋을 바탕으로 만든 파생 에셋을 선택하세요. 관계는 원본 → 파생 방향으로 기록됩니다.</p>
+            <div>
+              <label htmlFor="source-asset" className="field-label">
+                원본 에셋
+              </label>
+              <select
+                id="source-asset"
+                value={sourceAssetId}
+                onChange={(event) => setSourceAssetId(event.target.value)}
+                className="field"
+              >
+                <option value="">에셋을 선택해 주세요</option>
+                {sortedAssets.map((asset) => (
+                  <option key={asset.id} value={asset.id} disabled={asset.id === derivedAssetId}>
+                    {asset.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex justify-center text-gold-dark" aria-hidden="true">
+              <IconArrowRight className="h-5 w-5 rotate-90" />
+            </div>
+            <div>
+              <label htmlFor="derived-asset" className="field-label">
+                파생 에셋
+              </label>
+              <select
+                id="derived-asset"
+                value={derivedAssetId}
+                onChange={(event) => setDerivedAssetId(event.target.value)}
+                className="field"
+              >
+                <option value="">에셋을 선택해 주세요</option>
+                {sortedAssets.map((asset) => (
+                  <option key={asset.id} value={asset.id} disabled={asset.id === sourceAssetId}>
+                    {asset.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {relationCreateError && <p role="alert" className="text-[0.9375rem] text-danger">{relationCreateError}</p>}
+            <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
+              <button type="button" disabled={creatingRelation} onClick={closeRelationForm} className="btn btn-secondary">
+                취소
+              </button>
+              <button
+                type="submit"
+                disabled={creatingRelation || !derivedAssetId || !sourceAssetId || derivedAssetId === sourceAssetId}
+                className="btn btn-primary"
+              >
+                {creatingRelation ? '만드는 중…' : '관계 만들기'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {confirmRequest && <ConfirmDialog {...confirmRequest} onAnswer={answerConfirm} />}
+
+      <PrintReport
+        project={project}
+        ready={canPrintReport}
+        assets={sortAssetsByCreation(assets)}
+        relations={relations}
+        passportsByAssetId={passportsByAssetId}
+        assetNamesById={assetNamesById}
+        coverUrl={coverUrl}
+        dateRef={reportDateRef}
+      />
+    </div>
   )
 }

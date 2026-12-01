@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
+import { BrandLockup, BrandMark } from '../components/AppHeader'
+import { EmptyState } from '../components/StateViews'
+import { formatDate } from '../lib/format'
 
 type PublicPassport = {
   passport: { statement: string | null; license: string | null }
@@ -9,6 +12,15 @@ type PublicPassport = {
     relation_type: string
     source: { public_id: string; name: string } | { visibility: 'private' }
   } | null
+}
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="border-t border-line pt-5">
+      <h2 className="text-sm font-semibold text-gold-dark">{title}</h2>
+      <div className="mt-2 text-base leading-relaxed">{children}</div>
+    </section>
+  )
 }
 
 export default function PublicPassportPage() {
@@ -31,34 +43,88 @@ export default function PublicPassportPage() {
     return () => { active = false }
   }, [publicId])
 
+  const provenance = passport?.provenance ?? null
+
   return (
-    <main lang="ko" className="min-h-full bg-neutral-50 text-neutral-900 [overflow-wrap:anywhere]">
-      <div className="mx-auto max-w-2xl px-8 py-16">
-        <Link to="/" className="text-sm text-neutral-600 underline-offset-4 hover:underline">BAIKAL Creator Vault</Link>
-        {loading && <p className="mt-8 text-neutral-600">패스포트를 불러오는 중…</p>}
-        {!loading && !passport && <p className="mt-8 text-neutral-700">패스포트를 볼 수 없습니다.</p>}
+    <div lang="ko" className="min-h-dvh bg-ivory text-navy [overflow-wrap:anywhere]">
+      <header className="on-navy bg-navy text-ivory">
+        <div className="mx-auto flex min-h-16 max-w-3xl items-center px-4 py-2 sm:px-8">
+          <Link to="/" className="flex min-h-11 items-center gap-3" aria-label="BAIKAL Creator Vault">
+            <BrandMark />
+            <BrandLockup />
+          </Link>
+        </div>
+        <div aria-hidden="true" className="h-px bg-gold/40" />
+      </header>
+
+      <main id="main" className="mx-auto max-w-3xl px-4 py-8 sm:px-8 sm:py-14">
+        {loading && (
+          <div role="status" aria-live="polite" className="space-y-3">
+            <span className="sr-only">패스포트를 불러오는 중…</span>
+            <div aria-hidden="true" className="skeleton h-72 w-full" />
+          </div>
+        )}
+        {!loading && !passport && (
+          <EmptyState
+            title="패스포트를 볼 수 없습니다."
+            description="링크가 올바르지 않거나, 현재 공개되지 않은 패스포트입니다."
+          />
+        )}
         {passport && (
-          <article className="mt-8 rounded-md border border-neutral-200 bg-white p-6">
-            <p className="text-sm text-neutral-500">공개 패스포트</p>
-            <h1 className="mt-2 text-2xl font-semibold">{passport.asset.name}</h1>
-            <p className="mt-1 text-sm text-neutral-600">{passport.asset.type} - 등록일 {new Date(passport.asset.created_at).toLocaleString('ko-KR')}</p>
-            <dl className="mt-8 space-y-5 text-sm">
-              <div><dt className="font-medium text-neutral-700">창작자 설명</dt><dd className="mt-1 whitespace-pre-wrap">{passport.passport.statement || '작성된 창작자 설명이 없습니다.'}</dd></div>
-              <div><dt className="font-medium text-neutral-700">이용 조건</dt><dd className="mt-1">{passport.passport.license || '지정된 이용 조건이 없습니다.'}</dd></div>
-              {passport.provenance && (
-                <div>
-                  <dt className="font-medium text-neutral-700">창작 출처</dt>
-                  <dd className="mt-1">
-                    {'visibility' in passport.provenance.source
-                      ? '원본 에셋은 비공개입니다.'
-                      : `${passport.provenance.relation_type === 'derived_from' ? '원본 에셋' : `기타 관계 (${passport.provenance.relation_type})`}: ${passport.provenance.source.name}`}
-                  </dd>
-                </div>
-              )}
-            </dl>
+          <article
+            aria-label="공개 패스포트"
+            className="rounded-sm border border-gold-dark bg-white p-2 shadow-sm sm:p-3"
+          >
+            <div className="rounded-sm border border-line px-5 py-8 sm:px-12 sm:py-12">
+              <p className="eyebrow text-center">Public Passport</p>
+              <p className="mt-1 text-center text-sm font-semibold text-muted">공개 패스포트</p>
+              <h1 className="title-serif mt-6 text-center text-3xl sm:text-4xl">{passport.asset.name}</h1>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <span className="badge badge-gold">{passport.asset.type}</span>
+                <span className="text-sm text-muted">등록일 {formatDate(passport.asset.created_at)}</span>
+              </div>
+              <div aria-hidden="true" className="mx-auto mt-7 h-px w-24 bg-gold" />
+
+              <div className="mt-8 space-y-6">
+                <Section title="창작자 설명">
+                  <p className="whitespace-pre-wrap font-serif">
+                    {passport.passport.statement || '작성된 창작자 설명이 없습니다.'}
+                  </p>
+                </Section>
+                <Section title="이용 조건">
+                  <p>{passport.passport.license || '지정된 이용 조건이 없습니다.'}</p>
+                </Section>
+                {provenance && (
+                  <Section title="창작 출처">
+                    {'visibility' in provenance.source ? (
+                      <p>원본 에셋은 비공개입니다.</p>
+                    ) : (
+                      <p>
+                        <span className="text-muted">
+                          {provenance.relation_type === 'derived_from'
+                            ? '원본 에셋'
+                            : `기타 관계 (${provenance.relation_type})`}
+                          {': '}
+                        </span>
+                        <Link
+                          to={`/p/${provenance.source.public_id}`}
+                          className="inline-flex min-h-11 items-center font-semibold text-gold-dark underline underline-offset-4"
+                        >
+                          {provenance.source.name}
+                        </Link>
+                      </p>
+                    )}
+                  </Section>
+                )}
+              </div>
+
+              <p className="mt-10 border-t border-line pt-4 text-center text-sm text-muted">
+                BAIKAL Creator Vault에 기록된 공개 패스포트입니다. 창작자 설명과 이용 조건은 창작자가 직접 작성한 내용입니다.
+              </p>
+            </div>
           </article>
         )}
-      </div>
-    </main>
+      </main>
+    </div>
   )
 }
